@@ -60,40 +60,55 @@ idx_t RelationStatisticsHelper::CardinalityFromDouble(double cardinality) {
 	return LossyNumericCast<idx_t>(cardinality);
 }
 
-static bool MatchesTargetColumn(const Expression &expression, optional<ColumnBinding> target_binding) {
+static bool MatchesTargetColumn(const Expression &expression, optional<ColumnBinding> &target_binding,
+                                bool allow_bound_ref) {
 	if (expression.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
-		return !target_binding || expression.Cast<BoundColumnRefExpression>().Binding() == *target_binding;
+		auto &ref = expression.Cast<BoundColumnRefExpression>();
+		if (ref.Depth() != 0) {
+			return false;
+		}
+		if (!target_binding) {
+			target_binding = ref.Binding();
+			return true;
+		}
+		return ref.Binding() == *target_binding;
 	}
-	return !target_binding && expression.GetExpressionClass() == ExpressionClass::BOUND_REF;
+	return allow_bound_ref && !target_binding && expression.GetExpressionClass() == ExpressionClass::BOUND_REF;
 }
 
-optional_idx RelationStatisticsHelper::EstimateDirectFilterDomain(const Expression &expression,
-                                                                  optional<ColumnBinding> target_binding,
-                                                                  idx_t maximum_domain) {
+static optional_idx EstimateDirectFilterDomainInternal(const Expression &expression,
+                                                       optional<ColumnBinding> &target_binding, bool allow_bound_ref,
+                                                       idx_t maximum_domain) {
 	if (BoundComparisonExpression::IsComparison(expression)) {
 		auto &comparison = expression.Cast<BoundFunctionExpression>();
-		if (comparison.GetExpressionType() != ExpressionType::COMPARE_EQUAL) {
+		auto type = comparison.GetExpressionType();
+		if (type != ExpressionType::COMPARE_EQUAL && type != ExpressionType::COMPARE_NOT_DISTINCT_FROM) {
 			return {};
 		}
 		auto &left = BoundComparisonExpression::Left(comparison);
 		auto &right = BoundComparisonExpression::Right(comparison);
+		optional_ptr<const Expression> column;
 		optional_ptr<const Expression> constant;
-		if (MatchesTargetColumn(left, target_binding)) {
+		if (right.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+			column = left;
 			constant = right;
-		} else if (MatchesTargetColumn(right, target_binding)) {
+		} else if (left.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+			column = right;
 			constant = left;
 		}
-		if (constant && constant->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
-		    !constant->Cast<BoundConstantExpression>().GetValue().IsNull()) {
-			return optional_idx(MinValue<idx_t>(maximum_domain, 1));
+		if (!column || !MatchesTargetColumn(*column, target_binding, allow_bound_ref)) {
+			return {};
 		}
-		return {};
+		if (constant->Cast<BoundConstantExpression>().GetValue().IsNull()) {
+			return type == ExpressionType::COMPARE_EQUAL ? optional_idx(0) : optional_idx();
+		}
+		return optional_idx(MinValue<idx_t>(maximum_domain, 1));
 	}
 
 	if (expression.GetExpressionType() == ExpressionType::COMPARE_IN &&
 	    expression.GetExpressionClass() == ExpressionClass::BOUND_OPERATOR) {
 		auto &children = expression.Cast<BoundOperatorExpression>().GetChildren();
-		if (children.empty() || !MatchesTargetColumn(*children[0], target_binding)) {
+		if (children.empty()) {
 			return {};
 		}
 		value_set_t constants;
@@ -106,6 +121,9 @@ optional_idx RelationStatisticsHelper::EstimateDirectFilterDomain(const Expressi
 				constants.insert(value);
 			}
 		}
+		if (!MatchesTargetColumn(*children[0], target_binding, allow_bound_ref)) {
+			return {};
+		}
 		return optional_idx(MinValue<idx_t>(maximum_domain, constants.size()));
 	}
 
@@ -116,10 +134,13 @@ optional_idx RelationStatisticsHelper::EstimateDirectFilterDomain(const Expressi
 	if (expression.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
 		optional_idx result;
 		for (auto &child : conjunction.GetChildren()) {
-			auto child_bound = EstimateDirectFilterDomain(*child, target_binding, maximum_domain);
+			auto child_target = target_binding;
+			auto child_bound =
+			    EstimateDirectFilterDomainInternal(*child, child_target, allow_bound_ref, maximum_domain);
 			if (!child_bound.IsValid()) {
 				continue;
 			}
+			target_binding = child_target;
 			result = result.IsValid() ? MinValue(result.GetIndex(), child_bound.GetIndex()) : child_bound;
 		}
 		return result;
@@ -129,16 +150,35 @@ optional_idx RelationStatisticsHelper::EstimateDirectFilterDomain(const Expressi
 	}
 	idx_t result = 0;
 	for (auto &child : conjunction.GetChildren()) {
-		auto child_bound = EstimateDirectFilterDomain(*child, target_binding, maximum_domain);
+		auto child_target = target_binding;
+		auto child_bound = EstimateDirectFilterDomainInternal(*child, child_target, allow_bound_ref, maximum_domain);
 		if (!child_bound.IsValid()) {
 			return {};
 		}
+		target_binding = child_target;
 		if (child_bound.GetIndex() >= maximum_domain - result) {
 			return optional_idx(maximum_domain);
 		}
 		result += child_bound.GetIndex();
 	}
 	return optional_idx(result);
+}
+
+optional_idx RelationStatisticsHelper::EstimateDirectFilterDomain(const Expression &expression,
+                                                                  optional<ColumnBinding> target_binding,
+                                                                  idx_t maximum_domain) {
+	bool allow_bound_ref = !target_binding.has_value();
+	return EstimateDirectFilterDomainInternal(expression, target_binding, allow_bound_ref, maximum_domain);
+}
+
+optional<DirectFilterDomain> RelationStatisticsHelper::EstimateDirectFilterDomain(const Expression &expression,
+                                                                                  idx_t maximum_domain) {
+	optional<ColumnBinding> target_binding;
+	auto bound = EstimateDirectFilterDomainInternal(expression, target_binding, false, maximum_domain);
+	if (!bound.IsValid() || !target_binding) {
+		return {};
+	}
+	return DirectFilterDomain {*target_binding, bound.GetIndex()};
 }
 
 struct ExpressionBinding {

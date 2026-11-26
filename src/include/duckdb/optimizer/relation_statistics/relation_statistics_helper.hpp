@@ -51,6 +51,11 @@ struct TupleDomainRestrictionEstimate {
 	double groups;
 };
 
+struct DirectFilterDomain {
+	ColumnBinding binding;
+	idx_t bound;
+};
+
 class RelationStatisticsHelper {
 public:
 	static constexpr double DEFAULT_SELECTIVITY = 0.2;
@@ -126,6 +131,7 @@ public:
 	                                                                               RelationStatsExtractor &extractor);
 	static optional_idx EstimateDirectFilterDomain(const Expression &expression, optional<ColumnBinding> target_binding,
 	                                               idx_t maximum_domain);
+	static optional<DirectFilterDomain> EstimateDirectFilterDomain(const Expression &expression, idx_t maximum_domain);
 
 private:
 	static unique_ptr<BaseStatistics> GetColumnStatistics(LogicalGet &get, ClientContext &context,

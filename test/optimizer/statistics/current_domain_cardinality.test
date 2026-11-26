@@ -13,12 +13,12 @@ FROM range(1000);
 statement ok
 ANALYZE current_domain_values;
 
-# The scan estimates 200 surviving rows. Its later inclusive [0, 100] range
-# bound caps the single-key group estimate at 101 values.
+# The scan estimates 200 surviving rows. Its [0, 99] range bound caps the
+# single-key group estimate at 100 values.
 query II
 EXPLAIN SELECT k, count(*) FROM current_domain_values WHERE k < 100 GROUP BY k;
 ----
-physical_plan	<REGEX>:(?s).*PERFECT_HASH_GROUP_BY[^~]*~101 rows.*SEQ_SCAN.*Filters: k < 100.*
+physical_plan	<REGEX>:(?s).*PERFECT_HASH_GROUP_BY[^~]*~100 rows.*SEQ_SCAN.*Filters: k < 100.*
 
 query I rowsort
 SELECT k FROM current_domain_values WHERE k < 5 GROUP BY k;

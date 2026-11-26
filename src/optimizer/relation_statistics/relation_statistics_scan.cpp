@@ -195,8 +195,21 @@ public:
 		if (!has_bounds) {
 			return {};
 		}
-		auto matching = MaxValue(hugeint_t(0), upper - lower + 1);
-		return Hugeint::Cast<double>(matching) / Hugeint::Cast<double>(count);
+		return Hugeint::Cast<double>(Matching()) / Hugeint::Cast<double>(count);
+	}
+
+	//! Upper bound on the distinct values that satisfy the range.
+	optional_idx DomainBound() const {
+		uint64_t bound;
+		if (!has_bounds || !Hugeint::TryCast(Matching(), bound)) {
+			return {};
+		}
+		return optional_idx(bound);
+	}
+
+private:
+	hugeint_t Matching() const {
+		return MaxValue(hugeint_t(0), upper - lower + 1);
 	}
 
 private:
@@ -378,14 +391,18 @@ static void ApplyFilterEstimate(RelationStats &stats, FilterEstimate estimate) {
 	RelationStatisticsHelper::ApplyCardinality(stats, estimate.cardinality);
 }
 
-static void ApplyFilterDomainCap(RelationColumnStats &column, optional_idx cap) {
+static void ApplyFilterDomainCap(RelationColumnStats &column, optional_idx cap,
+                                 bool tighten_semi_anti_evidence = true) {
 	if (!cap.IsValid()) {
 		return;
 	}
-	column.current_domain =
-	    DistinctCount(MinValue(column.current_domain.distinct_count, CardinalityValue(cap.GetIndex())),
-	                  DistinctCountSource::CARDINALITY);
-	column.semi_anti_join_domain_evidence.TightenDomainBound(cap.GetIndex());
+	CardinalityValue cap_value(cap.GetIndex());
+	if (cap_value < column.current_domain.distinct_count) {
+		column.current_domain = DistinctCount(cap_value, DistinctCountSource::CARDINALITY);
+	}
+	if (tighten_semi_anti_evidence) {
+		column.semi_anti_join_domain_evidence.TightenDomainBound(cap.GetIndex());
+	}
 }
 
 static void ApplyDirectFilterDomain(RelationColumnStats &column, const Expression &expression,
@@ -549,6 +566,7 @@ RelationStats RelationStatisticsHelper::ExtractGetStats(LogicalGet &get, ClientC
 	}
 	RelationColumnStatsLookup columns(result);
 	FilterEstimate estimate {base_table_cardinality, true};
+	vector<optional_idx> range_domain_caps(result.columns.size());
 	for (auto &entry : get.table_filters) {
 		auto &filter = ExpressionFilter::GetExpressionFilter(entry.Filter(), "ExtractGetStats");
 		vector<ColumnBinding> bindings {ColumnBinding(get.table_index, entry.GetIndex())};
@@ -564,6 +582,9 @@ RelationStats RelationStatisticsHelper::ExtractGetStats(LogicalGet &get, ClientC
 			    *fraction == 0 ? CardinalityValue(0)
 			                   : FilterFraction(base_table_cardinality, MaxValue(DEFAULT_SELECTIVITY, *fraction));
 			estimate.Combine({range_cardinality, true, *fraction == 0});
+			if (!ExpressionFilter::IsOptionalFilter(entry.Filter())) {
+				range_domain_caps[entry.GetIndex().GetIndex()] = range.DomainBound();
+			}
 		}
 	}
 	if (get.table_filters.HasFilters()) {
@@ -581,7 +602,10 @@ RelationStats RelationStatisticsHelper::ExtractGetStats(LogicalGet &get, ClientC
 		}
 	}
 	ApplyFilterEstimate(result, estimate);
-	for (auto &column : result.columns) {
+	for (idx_t col_idx = 0; col_idx < result.columns.size(); col_idx++) {
+		auto &column = result.columns[col_idx];
+		// Range caps refine only the current domain, not the semi/anti join domain evidence.
+		ApplyFilterDomainCap(column, range_domain_caps[col_idx], false);
 		for (auto &entry : get.table_filters) {
 			if (ExpressionFilter::IsOptionalFilter(entry.Filter()) || entry.GetIndex() != column.binding.column_index) {
 				continue;

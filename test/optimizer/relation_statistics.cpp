@@ -3789,3 +3789,174 @@ TEST_CASE("Selected aggregate domain propagation falls back without a proven sou
 	}
 	connection.Rollback();
 }
+
+static unique_ptr<Expression> CreateConstantComparison(ColumnBinding column, int32_t value) {
+	return BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL,
+	                                         make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, column),
+	                                         make_uniq<BoundConstantExpression>(Value::INTEGER(value)));
+}
+
+static unique_ptr<Expression> CreateResidualAnd(unique_ptr<Expression> l, unique_ptr<Expression> r) {
+	return make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(l), std::move(r));
+}
+
+static unique_ptr<Expression> CreateResidualOr(unique_ptr<Expression> l, unique_ptr<Expression> r) {
+	return make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_OR, std::move(l), std::move(r));
+}
+
+static unique_ptr<Expression> CreateNullComparison(ExpressionType type, ColumnBinding column) {
+	return BoundComparisonExpression::Create(type, make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, column),
+	                                         make_uniq<BoundConstantExpression>(Value(LogicalType::INTEGER)));
+}
+
+TEST_CASE("Residual filter selectivity handles shapes that SQL folds or cannot express",
+          "[optimizer][relation_statistics]") {
+	auto x0 = ColumnBinding(TableIndex(0), ProjectionIndex(0));
+	auto y0 = ColumnBinding(TableIndex(0), ProjectionIndex(1));
+	auto z0 = ColumnBinding(TableIndex(0), ProjectionIndex(2));
+	auto k1 = ColumnBinding(TableIndex(1), ProjectionIndex(0));
+	auto x1 = ColumnBinding(TableIndex(1), ProjectionIndex(1));
+	// Base cross-product cardinality: 100 * 100 = 10000.
+	vector<RelationStats> stats {CreateStats({x0, y0, z0}, {20, 20, 20}, 100), CreateStats({k1, x1}, {100, 10}, 100)};
+	auto estimate = [&](unique_ptr<Expression> residual_expr) {
+		JoinRelationSetManager sets;
+		auto &ab = sets.Union(sets.GetJoinRelation(RelationIndex(0)), sets.GetJoinRelation(RelationIndex(1)));
+		FilterInfo info(std::move(residual_expr), ab, 0);
+		info.from_residual_predicate = true;
+		JoinPredicateModel model;
+		model.RegisterPredicate(info, JoinPredicateClass::OTHER, ColumnBinding(), ColumnBinding());
+		CardinalityEstimator estimator(sets, model);
+		estimator.Initialize(stats);
+		return estimator.EstimateCardinality(ab).GetDouble();
+	};
+
+	// Constant residuals keep exact 0/1 bounds; non-selective predicates keep the 0.2 default.
+	REQUIRE(estimate(make_uniq<BoundConstantExpression>(Value::BOOLEAN(true))) == Approx(10000.0));
+	REQUIRE(estimate(make_uniq<BoundConstantExpression>(Value::BOOLEAN(false))) == Approx(0.0));
+	REQUIRE(estimate(make_uniq<BoundConstantExpression>(Value(LogicalType::SQLNULL))) == Approx(0.0));
+	REQUIRE(estimate(CreateNullComparison(ExpressionType::COMPARE_DISTINCT_FROM, y0)) == Approx(2000.0));
+
+	// A column shared by a conjunct and a nested OR falls back to 0.2 regardless of operand order.
+	REQUIRE(estimate(CreateResidualAnd(
+	            CreateConstantComparison(x0, 1),
+	            CreateResidualOr(CreateConstantComparison(x0, 1), CreateConstantComparison(k1, 1)))) == Approx(2000.0));
+	REQUIRE(
+	    estimate(CreateResidualAnd(CreateResidualOr(CreateConstantComparison(x0, 1), CreateConstantComparison(k1, 1)),
+	                               CreateConstantComparison(x0, 1))) == Approx(2000.0));
+
+	// Same-relation products are floored at 1 / cardinality, including multi-column sub-expressions.
+	REQUIRE(
+	    estimate(CreateResidualAnd(CreateResidualAnd(CreateConstantComparison(x0, 1), CreateConstantComparison(y0, 2)),
+	                               CreateConstantComparison(z0, 3))) == Approx(100.0));
+	REQUIRE(
+	    estimate(CreateResidualAnd(CreateResidualOr(CreateConstantComparison(x0, 1), CreateConstantComparison(y0, 2)),
+	                               CreateConstantComparison(z0, 3))) == Approx(100.0));
+
+	// Nesting is evaluated up to the depth limit and falls back to 0.2 beyond it; flat binary OR chains do not.
+	auto make_nested = [&](idx_t depth) {
+		unique_ptr<Expression> expr = CreateConstantComparison(x0, 1);
+		for (idx_t d = 0; d < depth; d++) {
+			auto constant = make_uniq<BoundConstantExpression>(Value::BOOLEAN(d % 2 == 0));
+			expr = d % 2 == 0 ? CreateResidualAnd(std::move(expr), std::move(constant))
+			                  : CreateResidualOr(std::move(expr), std::move(constant));
+		}
+		return expr;
+	};
+	REQUIRE(estimate(make_nested(10)) == Approx(500.0));
+	REQUIRE(estimate(make_nested(40)) == Approx(2000.0));
+	auto deep_or = CreateResidualAnd(CreateConstantComparison(x0, 1), CreateConstantComparison(k1, 1));
+	for (int32_t i = 2; i <= 40; i++) {
+		auto branch = CreateResidualAnd(CreateConstantComparison(x0, i), CreateConstantComparison(k1, 1));
+		deep_or = CreateResidualOr(std::move(deep_or), std::move(branch));
+	}
+	REQUIRE(estimate(std::move(deep_or)) == Approx(200.0));
+
+	// IS DISTINCT FROM NULL passes through; IS NOT DISTINCT FROM NULL is unsupported (0.05 * 0.2 -> 100).
+	REQUIRE(estimate(CreateResidualAnd(CreateConstantComparison(x0, 1),
+	                                   CreateNullComparison(ExpressionType::COMPARE_DISTINCT_FROM, y0))) ==
+	        Approx(500.0));
+	REQUIRE(estimate(CreateResidualAnd(CreateConstantComparison(x0, 1),
+	                                   CreateNullComparison(ExpressionType::COMPARE_NOT_DISTINCT_FROM, y0))) ==
+	        Approx(100.0));
+
+	// Unfolded col = NULL removes its disjunct (1/20 * 1/10 -> 50); if all disjuncts are dead the filter is empty.
+	REQUIRE(
+	    estimate(CreateResidualOr(CreateResidualAnd(CreateConstantComparison(x0, 1), CreateConstantComparison(x1, 1)),
+	                              CreateResidualAnd(CreateNullComparison(ExpressionType::COMPARE_EQUAL, x0),
+	                                                CreateConstantComparison(x1, 2)))) == Approx(50.0));
+	REQUIRE(estimate(CreateResidualOr(CreateResidualAnd(CreateNullComparison(ExpressionType::COMPARE_EQUAL, x0),
+	                                                    CreateConstantComparison(x1, 1)),
+	                                  CreateResidualAnd(CreateNullComparison(ExpressionType::COMPARE_LESSTHAN, y0),
+	                                                    CreateConstantComparison(x1, 2)))) == Approx(0.0));
+
+	// Direct filter domains: col = NULL is empty, IS NOT DISTINCT FROM a constant is a point, outer refs are ignored.
+	auto eq_null = CreateNullComparison(ExpressionType::COMPARE_EQUAL, x0);
+	REQUIRE(RelationStatisticsHelper::EstimateDirectFilterDomain(*eq_null, x0, 100) == optional_idx(0));
+	auto ndf_null = CreateNullComparison(ExpressionType::COMPARE_NOT_DISTINCT_FROM, x0);
+	REQUIRE_FALSE(RelationStatisticsHelper::EstimateDirectFilterDomain(*ndf_null, x0, 100).IsValid());
+	auto ndf_value = BoundComparisonExpression::Create(ExpressionType::COMPARE_NOT_DISTINCT_FROM,
+	                                                   make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, x0),
+	                                                   make_uniq<BoundConstantExpression>(Value::INTEGER(5)));
+	REQUIRE(RelationStatisticsHelper::EstimateDirectFilterDomain(*ndf_value, x0, 100) == optional_idx(1));
+	auto correlated = BoundComparisonExpression::Create(
+	    ExpressionType::COMPARE_EQUAL, make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, x0, 1),
+	    make_uniq<BoundConstantExpression>(Value::INTEGER(5)));
+	REQUIRE_FALSE(RelationStatisticsHelper::EstimateDirectFilterDomain(*correlated, x0, 100).IsValid());
+	auto same_col_or = CreateResidualOr(CreateConstantComparison(x0, 1), CreateConstantComparison(x0, 2));
+	auto inferred = RelationStatisticsHelper::EstimateDirectFilterDomain(*same_col_or, 100);
+	REQUIRE(inferred.has_value());
+	REQUIRE(inferred->binding == x0);
+	REQUIRE(inferred->bound == 2);
+	auto mixed_col_or = CreateResidualOr(CreateConstantComparison(x0, 1), CreateConstantComparison(y0, 2));
+	REQUIRE_FALSE(RelationStatisticsHelper::EstimateDirectFilterDomain(*mixed_col_or, 100).has_value());
+}
+
+TEST_CASE("LEFT JOIN ON residual predicates keep exact constants and overlap guards",
+          "[optimizer][relation_statistics]") {
+	auto lk = ColumnBinding(TableIndex(0), ProjectionIndex(0));
+	auto la = ColumnBinding(TableIndex(0), ProjectionIndex(1));
+	auto rk = ColumnBinding(TableIndex(1), ProjectionIndex(0));
+	auto rc = ColumnBinding(TableIndex(1), ProjectionIndex(1));
+	auto rd = ColumnBinding(TableIndex(1), ProjectionIndex(2));
+	// Base LEFT match cardinality: 100 * 100000 / 100 = 100000; preserved left rows = 100.
+	vector<RelationStats> stats {CreateStats({lk, la}, {100, 20}, 100),
+	                             CreateStats({rk, rc, rd}, {100, 20, 10}, 100000)};
+	auto estimate = [&](vector<unique_ptr<Expression>> residuals) {
+		JoinRelationSetManager sets;
+		auto &left = sets.GetJoinRelation(RelationIndex(0));
+		auto &right = sets.GetJoinRelation(RelationIndex(1));
+		auto &root = sets.Union(left, right);
+		FilterInfo equality(CreateJoinComparison(lk, rk, ExpressionType::COMPARE_EQUAL), root, 0, JoinType::LEFT);
+		equality.SetLeftSet(left);
+		equality.SetRightSet(right);
+		equality.left_binding = lk;
+		equality.right_binding = rk;
+		equality.source_operator_index = optional_idx(0);
+		JoinPredicateModel model;
+		model.RegisterPredicate(equality, JoinPredicateClass::LEFT_JOIN, lk, rk);
+		vector<unique_ptr<JoinOrderOperator>> operators;
+		auto &op = AddOperator(operators, sets, left, right, JoinOrderOperatorType::LEFT);
+		for (auto &expr : residuals) {
+			op.conditions.emplace_back(std::move(expr));
+			op.residual_predicates.push_back(op.conditions.back().GetJoinExpression());
+		}
+		CardinalityEstimator estimator(sets, model);
+		estimator.Initialize(stats, operators);
+		return estimator.EstimateCardinality(root).GetDouble();
+	};
+	auto estimate_one = [&](unique_ptr<Expression> expr) {
+		vector<unique_ptr<Expression>> list;
+		list.push_back(std::move(expr));
+		return estimate(std::move(list));
+	};
+
+	// TRUE keeps all matches; FALSE and an unfolded impossible predicate keep only the preserved left rows.
+	REQUIRE(estimate_one(make_uniq<BoundConstantExpression>(Value::BOOLEAN(true))) == Approx(100000.0));
+	REQUIRE(estimate_one(make_uniq<BoundConstantExpression>(Value::BOOLEAN(false))) == Approx(100.0));
+	REQUIRE(estimate_one(CreateNullComparison(ExpressionType::COMPARE_EQUAL, rc)) == Approx(100.0));
+	// Residual ON predicates sharing l.a fall back to 0.2 * 0.2 -> 4000.
+	vector<unique_ptr<Expression>> overlapping;
+	overlapping.push_back(CreateResidualOr(CreateConstantComparison(la, 1), CreateConstantComparison(rc, 1)));
+	overlapping.push_back(CreateResidualOr(CreateConstantComparison(la, 1), CreateConstantComparison(rd, 1)));
+	REQUIRE(estimate(std::move(overlapping)) == Approx(4000.0));
+}
